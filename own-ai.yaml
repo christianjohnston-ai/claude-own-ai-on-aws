@@ -1,0 +1,275 @@
+AWSTemplateFormatVersion: "2010-09-09"
+Description: >-
+  Your own uncensored chat AI. This stack costs nothing by itself: it holds a small network with no way in, a watchdog, and the
+  recipe for one GPU machine. No machine exists until you start one, and it is erased when it switches off.
+
+Parameters:
+  IdleMinutes:
+    Type: Number
+    Default: 15
+    MinValue: 5
+    MaxValue: 60
+    Description: The machine erases itself after this many minutes without a question.
+  MaxHours:
+    Type: Number
+    Default: 3
+    MinValue: 1
+    MaxValue: 12
+    Description: No session lasts longer than this, whatever happens on the machine.
+  Image:
+    Type: AWS::SSM::Parameter::Value<AWS::EC2::Image::Id>
+    Default: /aws/service/deeplearning/ami/x86_64/base-oss-nvidia-driver-gpu-ubuntu-24.04/latest/ami-id
+    Description: Amazon's own Ubuntu 24.04 with the graphics driver already in it.
+  # The engine and the model are fixed by fingerprint. A file that changed, or broke on the way, is never started.
+  EngineRelease: {Type: String, Default: b13876}
+  EngineSha256: {Type: String, Default: f54478ce2ab76cf019bb6d8d429c843f1700733fcb59b04d0b813c4c36e4850d}
+  EngineCudaSha256: {Type: String, Default: 797eb5c6c1e6923860259a089980f8cc43ccfb6fc7594331f1d2fefc78d65490}
+  ModelUrl:
+    Type: String
+    Default: https://huggingface.co/mradermacher/Muse-Glimmer-1.5-30B-Uncensored-i1-GGUF/resolve/94cfe002de74650ee80f4e6843cc95248514b997/Muse-Glimmer-1.5-30B-Uncensored.i1-IQ4_XS.gguf
+  ModelBytes: {Type: Number, Default: 15218455040}
+  ModelSha256: {Type: String, Default: e80d461ca2644bedfe3645cf41a5a8e598c1b691a402a1238717fc8ba63e30c5}
+
+Resources:
+  # ------------------------------------------------------------------ the watchdog outside the machine (free at this size)
+  # The spending alarm is made by the script, not here: AWS cannot build one from a template in Stockholm (eu-north-1).
+  # The watchdog looks every 10 minutes instead of waiting once from the start: a look that fails is made good by the next one.
+  WatchdogLog:
+    Type: AWS::Logs::LogGroup
+    Properties: {RetentionInDays: 14}
+  WatchdogRole:
+    Type: AWS::IAM::Role
+    Properties:
+      AssumeRolePolicyDocument:
+        Version: "2012-10-17"
+        Statement: [{Effect: Allow, Principal: {Service: lambda.amazonaws.com}, Action: "sts:AssumeRole"}]
+      Policies:
+        - PolicyName: erase-old-own-ai-machines
+          PolicyDocument:
+            Version: "2012-10-17"
+            Statement:
+              - {Effect: Allow, Action: "ec2:DescribeInstances", Resource: "*"}
+              - Effect: Allow
+                Action: "ec2:TerminateInstances"
+                Resource: !Sub "arn:${AWS::Partition}:ec2:${AWS::Region}:${AWS::AccountId}:instance/*"
+                Condition: {StringEquals: {"aws:ResourceTag/own-ai": machine}}
+              - {Effect: Allow, Action: ["logs:CreateLogStream", "logs:PutLogEvents"], Resource: !GetAtt WatchdogLog.Arn}
+  Watchdog:
+    Type: AWS::Lambda::Function
+    Properties:
+      Description: Erases an own-ai machine that is older than the longest session.
+      Runtime: python3.13
+      Handler: index.handler
+      Timeout: 60
+      MemorySize: 128
+      Role: !GetAtt WatchdogRole.Arn
+      LoggingConfig: {LogGroup: !Ref WatchdogLog}
+      Environment: {Variables: {MAX_HOURS: !Ref MaxHours}}
+      Code:
+        ZipFile: |
+          import datetime, os
+          import boto3
+
+          def handler(event, context):
+              ec2 = boto3.client("ec2")
+              # Ten minutes of grace: the machine's own limit should win, this one is for when that one broke.
+              limit = datetime.timedelta(hours=float(os.environ["MAX_HOURS"]), minutes=10)
+              now = datetime.datetime.now(datetime.timezone.utc)
+              pages = ec2.get_paginator("describe_instances").paginate(Filters=[
+                  {"Name": "tag:own-ai", "Values": ["machine"]},
+                  {"Name": "instance-state-name", "Values": ["pending", "running", "stopping", "stopped"]}])
+              seen = [i for p in pages for r in p["Reservations"] for i in r["Instances"]]
+              old = [i["InstanceId"] for i in seen if now - i["LaunchTime"] > limit]
+              if old:
+                  ec2.terminate_instances(InstanceIds=old)
+              print(f"machines: {len(seen)}, erased: {old}")
+              return {"machines": len(seen), "erased": old}
+  WatchdogClock:
+    Type: AWS::Events::Rule
+    Properties:
+      Description: Runs the own-ai watchdog every 10 minutes.
+      ScheduleExpression: rate(10 minutes)
+      Targets: [{Id: watchdog, Arn: !GetAtt Watchdog.Arn}]
+  WatchdogMayRun:
+    Type: AWS::Lambda::Permission
+    Properties: {Action: "lambda:InvokeFunction", FunctionName: !Ref Watchdog, Principal: events.amazonaws.com, SourceArn: !GetAtt WatchdogClock.Arn}
+
+  # ------------------------------------------------------------------ the network: nothing can come in
+  Vpc:
+    Type: AWS::EC2::VPC
+    Properties: {CidrBlock: 10.61.0.0/24, EnableDnsSupport: true, Tags: [{Key: Name, Value: own-ai}]}
+  Gateway:
+    Type: AWS::EC2::InternetGateway
+    Properties: {Tags: [{Key: Name, Value: own-ai}]}
+  GatewayLink:
+    Type: AWS::EC2::VPCGatewayAttachment
+    Properties: {VpcId: !Ref Vpc, InternetGatewayId: !Ref Gateway}
+  Routes:
+    Type: AWS::EC2::RouteTable
+    Properties: {VpcId: !Ref Vpc, Tags: [{Key: Name, Value: own-ai}]}
+  RouteOut:
+    Type: AWS::EC2::Route
+    DependsOn: GatewayLink
+    Properties: {RouteTableId: !Ref Routes, DestinationCidrBlock: 0.0.0.0/0, GatewayId: !Ref Gateway}
+  # Three zones on purpose. AWS often has no free GPU machine in one zone and plenty in the next.
+  SubnetA:
+    Type: AWS::EC2::Subnet
+    Properties: {VpcId: !Ref Vpc, CidrBlock: 10.61.0.0/26, AvailabilityZone: !Select [0, !GetAZs ""], MapPublicIpOnLaunch: true, Tags: [{Key: Name, Value: own-ai}]}
+  SubnetB:
+    Type: AWS::EC2::Subnet
+    Properties: {VpcId: !Ref Vpc, CidrBlock: 10.61.0.64/26, AvailabilityZone: !Select [1, !GetAZs ""], MapPublicIpOnLaunch: true, Tags: [{Key: Name, Value: own-ai}]}
+  SubnetC:
+    Type: AWS::EC2::Subnet
+    Properties: {VpcId: !Ref Vpc, CidrBlock: 10.61.0.128/26, AvailabilityZone: !Select [2, !GetAZs ""], MapPublicIpOnLaunch: true, Tags: [{Key: Name, Value: own-ai}]}
+  RouteA:
+    Type: AWS::EC2::SubnetRouteTableAssociation
+    Properties: {SubnetId: !Ref SubnetA, RouteTableId: !Ref Routes}
+  RouteB:
+    Type: AWS::EC2::SubnetRouteTableAssociation
+    Properties: {SubnetId: !Ref SubnetB, RouteTableId: !Ref Routes}
+  RouteC:
+    Type: AWS::EC2::SubnetRouteTableAssociation
+    Properties: {SubnetId: !Ref SubnetC, RouteTableId: !Ref Routes}
+  NoWayIn:
+    Type: AWS::EC2::SecurityGroup
+    Properties:
+      GroupDescription: Nothing may come in. Out only for the downloads and for the tunnel to your computer.
+      VpcId: !Ref Vpc
+      SecurityGroupIngress: []
+      SecurityGroupEgress:
+        - {IpProtocol: tcp, FromPort: 443, ToPort: 443, CidrIp: 0.0.0.0/0}
+      Tags: [{Key: Name, Value: own-ai}]
+
+  # ------------------------------------------------------------------ what the machine may do in your account: only hold the tunnel
+  MachineRole:
+    Type: AWS::IAM::Role
+    Properties:
+      AssumeRolePolicyDocument:
+        Version: "2012-10-17"
+        Statement: [{Effect: Allow, Principal: {Service: ec2.amazonaws.com}, Action: "sts:AssumeRole"}]
+      # AWS's ready-made policy for this (AmazonSSMManagedInstanceCore) also reads every parameter in the account. This does not.
+      Policies:
+        - PolicyName: tunnel-only
+          PolicyDocument:
+            Version: "2012-10-17"
+            Statement:
+              - Effect: Allow
+                Action: ["ssm:UpdateInstanceInformation", "ssmmessages:CreateControlChannel", "ssmmessages:CreateDataChannel", "ssmmessages:OpenControlChannel", "ssmmessages:OpenDataChannel"]
+                Resource: "*"
+  MachineProfile:
+    Type: AWS::IAM::InstanceProfile
+    Properties: {Roles: [!Ref MachineRole]}
+
+  # ------------------------------------------------------------------ the recipe for the machine
+  Recipe:
+    Type: AWS::EC2::LaunchTemplate
+    # Guards first: with no recipe there is no machine, so a machine without its guards cannot be started.
+    DependsOn: [WatchdogClock, WatchdogMayRun, RouteOut]
+    Properties:
+      LaunchTemplateData:
+        ImageId: !Ref Image
+        InstanceInitiatedShutdownBehavior: terminate   # switching off = erased, disk included. Nothing is left that costs money.
+        IamInstanceProfile: {Arn: !GetAtt MachineProfile.Arn}
+        SecurityGroupIds: [!Ref NoWayIn]
+        MetadataOptions: {HttpTokens: required, HttpPutResponseHopLimit: 1, HttpEndpoint: enabled}
+        BlockDeviceMappings:
+          - DeviceName: /dev/sda1
+            # Faster than the standard disk, for about a cent and a half per hour: it saves minutes at every start.
+            Ebs: {VolumeSize: 100, VolumeType: gp3, Throughput: 400, Encrypted: true, DeleteOnTermination: true}
+        TagSpecifications:
+          - {ResourceType: instance, Tags: [{Key: Name, Value: own-ai}, {Key: own-ai, Value: machine}]}
+          - {ResourceType: volume, Tags: [{Key: Name, Value: own-ai}, {Key: own-ai, Value: disk}]}
+        UserData:
+          Fn::Base64: !Sub |
+            #!/bin/bash
+            # Runs once, as root, when the machine is born. The switch-off comes before everything else.
+            mkdir -p /opt/own-ai/engine /run/own-ai
+            cat > /opt/own-ai/switch-off <<'OFF'
+            #!/bin/bash
+            # Every minute. "Off" means erased, because the recipe says so.
+            up=$(cut -d. -f1 /proc/uptime); now=$(date +%s); last=/run/own-ai/last; seen=/run/own-ai/seen
+            off() { echo "own-ai: switching off, $1" | tee -a /var/log/own-ai.log > /dev/console; /usr/sbin/shutdown -h now; exit 0; }
+            [ "$up" -gt $(( ${MaxHours} * 3600 )) ] && off "longest session reached"
+            [ -f /run/own-ai/failed ] && [ "$up" -gt 900 ] && off "the setup failed"
+            m=$(curl -s -m 20 http://127.0.0.1:8080/metrics); rc=$?
+            # 28 = no answer in time, so it is working on something. Any other error = not up yet, or gone.
+            if [ $rc -eq 28 ]; then touch $last; exit 0; fi
+            if [ $rc -ne 0 ] || [ -z "$m" ]; then
+              [ -f $last ] || { [ "$up" -gt 1800 ] && off "the model never answered"; exit 0; }
+            else
+              [ -f $last ] || touch $last
+              busy=$(echo "$m" | awk '/^llamacpp:requests_processing /{print int($2)}')
+              sum=$(echo "$m" | awk '/^llamacpp:(prompt_tokens_total|tokens_predicted_total) /{s+=$2} END{printf "%.0f", s}')
+              if [ "$busy" != 0 ] || [ "$sum" != "$(cat $seen 2>/dev/null)" ]; then echo "$sum" > $seen; touch $last; fi
+            fi
+            [ $(( now - $(stat -c %Y $last) )) -gt $(( ${IdleMinutes} * 60 )) ] && off "nobody asked anything for ${IdleMinutes} minutes"
+            exit 0
+            OFF
+            chmod 755 /opt/own-ai/switch-off
+            printf '[Service]\nType=oneshot\nExecStart=/opt/own-ai/switch-off\n' > /etc/systemd/system/own-ai-off.service
+            printf '[Timer]\nOnBootSec=60\nOnUnitActiveSec=60\nAccuracySec=5\n[Install]\nWantedBy=timers.target\n' > /etc/systemd/system/own-ai-off.timer
+            systemctl daemon-reload; systemctl enable --now own-ai-off.timer
+
+            say() { echo "own-ai: $(cut -d. -f1 /proc/uptime)s $*" | tee -a /var/log/own-ai.log > /dev/console; }
+            fail() { say "FAILED: $*"; touch /run/own-ai/failed; exit 1; }
+            set -o pipefail
+            cd /opt/own-ai || fail "no folder"
+
+            say "fetching the engine and the model"
+            REL=https://github.com/ggml-org/llama.cpp/releases/download/${EngineRelease}
+            engine() {  # name, fingerprint
+              curl -sfL --retry 5 --retry-all-errors -o "$1" "$REL/$1" && echo "$2  $1" | sha256sum -c --quiet && tar -xzf "$1" -C engine --strip-components=1 && rm "$1"
+            }
+            engine llama-${EngineRelease}-bin-ubuntu-cuda-12.8-x64.tar.gz ${EngineSha256} & e1=$!
+            engine cudart-llama-${EngineRelease}-bin-ubuntu-cuda-12.8-x64.tar.gz ${EngineCudaSha256} & e2=$!
+            # Eight pieces at once: one stream alone is several times slower.
+            truncate -s ${ModelBytes} model.part; step=$(( ${ModelBytes} / 8 + 1 )); jobs=""
+            for i in 0 1 2 3 4 5 6 7; do
+              a=$(( i * step )); b=$(( a + step - 1 )); [ $b -ge ${ModelBytes} ] && b=$(( ${ModelBytes} - 1 ))
+              ( for t in 1 2 3 4 5; do
+                  curl -sfL -r $a-$b "${ModelUrl}" | dd of=model.part bs=4M seek=$a oflag=seek_bytes iflag=fullblock conv=notrunc status=none && exit 0
+                  sleep $(( t * 5 ))
+                done; exit 1 ) & jobs="$jobs $!"
+            done
+            for j in $jobs; do wait $j || fail "the model download broke off"; done
+            wait $e1 && wait $e2 || fail "the engine download broke off, or its fingerprint is wrong"
+            say "checking the model's fingerprint"
+            echo "${ModelSha256}  model.part" | sha256sum -c --quiet || fail "the model file is not the one this was built for"
+            mv model.part model.gguf
+
+            say "starting the model"
+            useradd --system --no-create-home --shell /usr/sbin/nologin own-ai
+            for g in video render; do getent group $g > /dev/null && usermod -aG $g own-ai; done
+            # The engine runs without the right to create the graphics card's device files, so root does it first.
+            nvidia-modprobe -u -c=0 || true
+            nvidia-smi --query-gpu=name,memory.total,driver_version --format=csv,noheader | tee -a /var/log/own-ai.log > /dev/console || fail "no graphics card answered"
+            cat > /etc/systemd/system/own-ai.service <<'UNIT'
+            [Unit]
+            Description=The model. Runs a file made by strangers, so it gets no internet and no rights.
+            [Service]
+            User=own-ai
+            WorkingDirectory=/opt/own-ai/engine
+            Environment=HOME=/var/cache/own-ai LD_LIBRARY_PATH=/opt/own-ai/engine
+            CacheDirectory=own-ai
+            ExecStart=/opt/own-ai/engine/llama-server -m /opt/own-ai/model.gguf --alias own-ai --host 127.0.0.1 --port 8080 \
+              -ngl 99 -fa on --jinja -c 65536 -np 4 --kv-unified --temp 1.0 --top-p 0.95 --top-k 64 --min-p 0 \
+              --chat-template-kwargs '{"reasoning_effort":"low"}' --metrics --no-slots --offline
+            Restart=on-failure
+            RestartSec=5
+            NoNewPrivileges=yes
+            ProtectSystem=strict
+            ProtectHome=yes
+            PrivateTmp=yes
+            IPAddressDeny=any
+            IPAddressAllow=localhost
+            UNIT
+            systemctl daemon-reload; systemctl start own-ai.service
+            for _ in $(seq 180); do curl -sf -m 3 http://127.0.0.1:8080/health > /dev/null && { say "READY"; exit 0; }; sleep 2; done
+            journalctl -u own-ai.service --no-pager -n 30 -o cat | tee -a /var/log/own-ai.log > /dev/console
+            fail "the model did not start"
+
+Outputs:
+  Recipe: {Value: !Ref Recipe}
+  Subnets: {Value: !Join [" ", [!Ref SubnetA, !Ref SubnetB, !Ref SubnetC]]}
+  IdleMinutes: {Value: !Ref IdleMinutes}
+  MaxHours: {Value: !Ref MaxHours}

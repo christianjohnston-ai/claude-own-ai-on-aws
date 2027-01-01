@@ -1,0 +1,227 @@
+#!/bin/bash
+# Your own uncensored chat AI on a graphics machine in your own AWS account.
+#   ./own-ai check     looks at your account. Free, changes nothing
+#   ./own-ai limit     asks AWS for permission to start one graphics machine. Free
+#   ./own-ai create    builds the alarm, the watchdog and the recipe. Free, starts no machine
+#   ./own-ai start     starts the machine. THIS COSTS MONEY until it is off again
+#   ./own-ai open      opens the chat again when the connection dropped
+#   ./own-ai ask "..." asks one question from the terminal (or: cat file | ./own-ai ask "what to do with it")
+#   ./own-ai status    is it on, since when, about how much so far
+#   ./own-ai log       what the machine is doing
+#   ./own-ai stop      erases the machine now
+#   ./own-ai delete    removes everything this made in your account
+set -u
+export MSYS_NO_PATHCONV=1          # Git Bash on Windows would rewrite AWS names that start with a slash
+here=$(cd "$(dirname "$0")" && pwd)
+profile=${OWN_AI_PROFILE:-own-ai}
+port=${OWN_AI_PORT:-8088}
+stack=own-ai
+box="$here/.own-ai"                # remembers the account, the region and the tunnel. Never committed
+types=${OWN_AI_TYPES:-"g6.xlarge g5.xlarge"}   # both have a 24 GB card and need a limit of 4. Cheapest first
+limit_code=L-DB2E81BA              # "Running On-Demand G and VT instances"
+
+# Only the login named above may ever be used. A work login left in the terminal is the expensive kind of mistake.
+unset AWS_ACCESS_KEY_ID AWS_SECRET_ACCESS_KEY AWS_SESSION_TOKEN AWS_PROFILE AWS_DEFAULT_PROFILE AWS_REGION AWS_DEFAULT_REGION
+die() { echo "STOP: $*" >&2; exit 1; }
+[ "$profile" = default ] && die "the default AWS login is never used here. Make one called own-ai."
+mkdir -p "$box"
+region=${OWN_AI_REGION:-$(cat "$box/region" 2>/dev/null || aws configure get region --profile "$profile" 2>/dev/null)}
+cloud() { aws --profile "$profile" --region "$region" --no-cli-pager --output text "$@"; }
+
+tools() {
+  command -v aws > /dev/null || die "the AWS command line is missing: https://docs.aws.amazon.com/cli/latest/userguide/getting-started-install.html"
+  command -v session-manager-plugin > /dev/null || die "AWS's Session Manager plugin is missing: https://docs.aws.amazon.com/systems-manager/latest/userguide/session-manager-working-with-install-plugin.html"
+  command -v curl > /dev/null || die "curl is missing"
+}
+who() {
+  [ -n "$region" ] || die "no region is set. Run: aws configure set region us-east-2 --profile $profile (or your own region)"
+  account=$(cloud sts get-caller-identity --query Account 2>"$box/error") || { cat "$box/error" >&2; die "AWS did not accept the login '$profile'. Run: aws login --profile $profile"; }
+  if [ -f "$box/account" ] && [ "$(cat "$box/account")" != "$account" ]; then
+    die "this login belongs to account $account, but everything was built in $(cat "$box/account"). Nothing was changed."
+  fi
+}
+limit() { cloud service-quotas get-service-quota --service-code ec2 --quota-code $limit_code --query Quota.Value 2>/dev/null || cloud service-quotas get-aws-default-service-quota --service-code ec2 --quota-code $limit_code --query Quota.Value; }
+output() { cloud cloudformation describe-stacks --stack-name $stack --query "Stacks[0].Outputs[?OutputKey=='$1'].OutputValue" 2>/dev/null | grep -v '^None$'; }   # "None" = a stack that never finished
+# Prints "id type state started" for every machine of ours that still exists. Fails when AWS does not answer: no answer is not "off".
+machines() {
+  cloud ec2 describe-instances --filters Name=tag:own-ai,Values=machine Name=instance-state-name,Values=pending,running,stopping,stopped \
+    --query 'Reservations[].Instances[].[InstanceId,InstanceType,State.Name,LaunchTime]'
+}
+price() {  # dollars an hour for a machine type here, from AWS's own price list. The list itself lives in us-east-1
+  aws --profile "$profile" --region us-east-1 --no-cli-pager --output text pricing get-products --service-code AmazonEC2 --max-items 1 \
+    --filters "Type=TERM_MATCH,Field=instanceType,Value=$1" "Type=TERM_MATCH,Field=regionCode,Value=$region" Type=TERM_MATCH,Field=operatingSystem,Value=Linux \
+      Type=TERM_MATCH,Field=tenancy,Value=Shared Type=TERM_MATCH,Field=preInstalledSw,Value=NA Type=TERM_MATCH,Field=capacitystatus,Value=Used \
+    --query 'PriceList[0]' 2>/dev/null | grep -o '"USD": *"[0-9.]*"' | head -1 | grep -o '[0-9.]*[0-9]'
+}
+hourly() { awk -v p="$1" 'BEGIN{printf "%.2f", p + 0.005 + 0.03}'; }    # plus the address and the disk, which exist only while it is on
+answers() { curl -sf -m 4 "http://127.0.0.1:$port/health" > /dev/null 2>&1; }
+# Stops our own tunnel and nothing else: only the recorded number, and only when that process really is this tunnel.
+# Numbers are reused after a restart, and a name pattern can hit anything on your computer.
+untunnel() {
+  t=$(cat "$box/tunnel" 2>/dev/null); rm -f "$box/tunnel"
+  case "$t" in ''|*[!0-9]*) return 0;; esac
+  ps -o command= -p "$t" 2>/dev/null | grep -q AWS-StartPortForwardingSession || return 0
+  for c in $(pgrep -P "$t"); do kill "$c" 2>/dev/null; done
+  kill "$t" 2>/dev/null; return 0
+}
+tunnel() {
+  untunnel
+  # In a session of its own (setsid), so that it lives on when the program that ran this script is closed or cut off.
+  nohup perl -MPOSIX -e 'POSIX::setsid(); exec @ARGV or die' aws --profile "$profile" --region "$region" ssm start-session --target "$1" --document-name AWS-StartPortForwardingSession \
+    --parameters "{\"portNumber\":[\"8080\"],\"localPortNumber\":[\"$port\"]}" > "$box/tunnel.log" 2>&1 < /dev/null &
+  echo $! > "$box/tunnel"
+}
+show() { case "$(uname -s)" in Darwin) open "$1";; Linux) xdg-open "$1" > /dev/null 2>&1;; *) start "" "$1" 2>/dev/null || explorer.exe "$1";; esac; true; }
+running() {  # sets id, kind, began. Returns 1 when there is no machine
+  m=$(machines) || die "AWS did not answer, so I do not know whether the machine is on. Try again, or look in the AWS console under EC2."
+  m=$(echo "$m" | awk 'NF>3 && ($3=="running" || $3=="pending")' | head -1)
+  [ -n "$m" ] || return 1
+  id=$(echo "$m" | awk '{print $1}'); kind=$(echo "$m" | awk '{print $2}'); began=$(echo "$m" | awk '{print $4}')
+}
+minutes() { perl -MTime::Local -e '$ARGV[0]=~/(\d+)-(\d+)-(\d+)T(\d+):(\d+):(\d+)/; printf "%d", (time-timegm($6,$5,$4,$3,$2-1,$1))/60' "$began"; }
+
+# A machine that erased itself takes its log along. AWS keeps the last screen of it for about an hour.
+last_words() { cloud ec2 get-console-output --instance-id "$(cat "$box/last" 2>/dev/null)" --query Output 2>/dev/null | tr '\r' '\n' | grep 'own-ai:' | sed 's/.*own-ai:/  /' | tail -12; }
+
+connect() {  # waits until the model answers through the tunnel
+  echo "Waiting for the model. A new machine has to fetch 15 GB first."
+  t0=$(date +%s); told=0
+  while :; do
+    waited=$(( $(date +%s) - t0 ))
+    answers && { echo "READY after $waited seconds: http://localhost:$port"; return 0; }
+    [ $waited -gt 1500 ] && die "no answer after 25 minutes. Run ./own-ai log, then ./own-ai stop"
+    running || { echo "Its last words:"; last_words; die "the machine switched itself off before it was ready. The lines above say why. If there are none, try ./own-ai log in a few minutes."; }
+    on=$(cloud ssm describe-instance-information --filters "Key=InstanceIds,Values=$id" --query 'InstanceInformationList[0].PingStatus' 2>/dev/null)
+    if [ "$on" = Online ] && { [ ! -f "$box/tunnel" ] || ! kill -0 "$(cat "$box/tunnel")" 2>/dev/null; }; then tunnel "$id"; fi
+    [ $(( waited / 30 )) -gt $told ] && { told=$(( waited / 30 )); echo "  $waited seconds"; }
+    sleep 5
+  done
+}
+
+case "${1:-help}" in
+check)
+  tools; who
+  echo "Account   $account"
+  echo "Login     $(cloud sts get-caller-identity --query Arn)"
+  echo "Region    $region"
+  have=$(limit); echo "Limit     ${have:-unknown} (one machine needs 4)"
+  wait_for=$(cloud service-quotas list-requested-service-quota-change-history-by-quota --service-code ec2 --quota-code $limit_code --query 'RequestedQuotas[0].[Status,DesiredValue]' 2>/dev/null)
+  [ -n "$wait_for" ] && [ "$wait_for" != None ] && echo "Request   $wait_for"
+  for t in $types; do p=$(price "$t"); [ -n "$p" ] && echo "Price     $t: about \$$(hourly "$p") an hour while it is on"; done
+  s=$(cloud cloudformation describe-stacks --stack-name $stack --query 'Stacks[0].StackStatus' 2>/dev/null); echo "Built     ${s:-not yet}"
+  if running; then echo "Machine   ON ($id, $kind, $(minutes) minutes)"; else echo "Machine   off"; fi
+  ;;
+limit)
+  tools; who
+  have=$(limit); awk -v h="${have:-0}" 'BEGIN{exit !(h>=4)}' && { echo "Your limit is $have already. Nothing to ask for."; exit 0; }
+  cloud service-quotas request-service-quota-increase --service-code ec2 --quota-code $limit_code --desired-value 4 --query 'RequestedQuota.[Status,DesiredValue]' || die "AWS did not take the request. Do it by hand: https://console.aws.amazon.com/servicequotas/home/services/ec2/quotas/$limit_code"
+  echo "Asked for 4, the smallest number that is enough. ./own-ai check shows when it is granted."
+  ;;
+create)
+  tools; who
+  mail=${2:-}; usd=${3:-25}
+  case "$mail" in none|?*@?*.?*) ;; *) mail="";; esac
+  [ -n "$mail" ] || die "give the email for the spending alarm: ./own-ai create you@example.com 25"
+  echo "$account" > "$box/account"; echo "$region" > "$box/region"
+  # The alarm comes first. AWS emails at half of the amount, at all of it, and when it expects the month to pass it.
+  if [ "$mail" = none ]; then
+    echo "No alarm by email. Only right when AWS's own spend limit is set: https://settings.aws.com, Billing."
+  else
+    aws --profile "$profile" --region us-east-1 --no-cli-pager budgets delete-budget --account-id "$account" --budget-name own-ai > /dev/null 2>&1
+    note() { printf '{"Notification":{"NotificationType":"%s","ComparisonOperator":"GREATER_THAN","Threshold":%s},"Subscribers":[{"SubscriptionType":"EMAIL","Address":"%s"}]}' "$1" "$2" "$mail"; }
+    aws --profile "$profile" --region us-east-1 --no-cli-pager budgets create-budget --account-id "$account" \
+      --budget "{\"BudgetName\":\"own-ai\",\"BudgetType\":\"COST\",\"TimeUnit\":\"MONTHLY\",\"BudgetLimit\":{\"Amount\":\"$usd\",\"Unit\":\"USD\"}}" \
+      --notifications-with-subscribers "[$(note ACTUAL 50),$(note ACTUAL 100),$(note FORECASTED 100)]" || die "AWS did not take the spending alarm, so nothing else was built."
+    echo "Alarm set: $mail hears from AWS at \$$usd a month."
+  fi
+  # A first try that failed leaves an empty shell that AWS refuses to update.
+  if [ "$(cloud cloudformation describe-stacks --stack-name $stack --query 'Stacks[0].StackStatus' 2>/dev/null)" = ROLLBACK_COMPLETE ]; then
+    cloud cloudformation delete-stack --stack-name $stack && cloud cloudformation wait stack-delete-complete --stack-name $stack
+  fi
+  cloud cloudformation deploy --stack-name $stack --template-file "$here/own-ai.yaml" --capabilities CAPABILITY_IAM --no-fail-on-empty-changeset \
+    ${OWN_AI_SETTINGS:+--parameter-overrides $OWN_AI_SETTINGS} || {
+      cloud cloudformation describe-stack-events --stack-name $stack --query "StackEvents[?contains(ResourceStatus,'FAILED')].[LogicalResourceId,ResourceStatusReason]" | head -5
+      die "the setup did not finish. The lines above say why. Nothing is running."; }
+  echo "Built. No machine is running, and nothing of this costs money until ./own-ai start"
+  ;;
+start)
+  tools; who
+  recipe=$(output Recipe); [ -n "$recipe" ] || die "nothing is built yet. First: ./own-ai create you@example.com 25"
+  # Without a tunnel of ours nothing may answer on this port. Otherwise "ready" would mean some other program on this computer.
+  if [ ! -f "$box/tunnel" ] && curl -s -m 3 -o /dev/null "http://127.0.0.1:$port/"; then
+    die "another program on this computer already uses port $port. Nothing was started. Use a free one: OWN_AI_PORT=8089 ./own-ai start"
+  fi
+  if running; then
+    echo "A machine is on already ($id, $kind, $(minutes) minutes). Using it."
+  else
+    id=""
+    for kind in $types; do
+      for net in $(output Subnets); do
+        id=$(cloud ec2 run-instances --launch-template "LaunchTemplateId=$recipe,Version=\$Latest" --instance-type "$kind" --subnet-id "$net" --query 'Instances[0].InstanceId' 2>"$box/error") && break 2
+        id=""
+        if grep -q VcpuLimitExceeded "$box/error"; then
+          die "AWS does not allow this account a graphics machine yet. Run ./own-ai limit, then wait for the yes. (Just stopped one? Wait two minutes.)"
+        elif grep -q -E 'InsufficientInstanceCapacity|Unsupported|InsufficientFreeAddresses' "$box/error"; then
+          echo "No free $kind in this zone, trying the next."
+        else
+          cat "$box/error" >&2; die "AWS refused to start the machine. Nothing is running."
+        fi
+      done
+    done
+    [ -n "$id" ] || die "AWS has no free machine of this kind in any zone right now. Nothing was charged. Try again in half an hour."
+    p=$(price "$kind"); began=$(date -u +%Y-%m-%dT%H:%M:%S)
+    echo "ON: $id, $kind${p:+, about \$$(hourly "$p") an hour}. It erases itself after $(output IdleMinutes) quiet minutes, and after $(output MaxHours) hours in any case."
+    echo "$id" > "$box/last"; sleep 5
+  fi
+  connect; show "http://localhost:$port"
+  ;;
+open)
+  tools; who; running || die "the machine is off. ./own-ai start"
+  answers || { untunnel; connect; }; show "http://localhost:$port"
+  ;;
+ask)
+  shift; q="$*"; [ -t 0 ] || { more=$(cat); [ -n "$more" ] && q="$q
+
+$more"; }
+  [ -n "$q" ] || die 'give a question: ./own-ai ask "..."'
+  answers || die "the model does not answer. Is it on? ./own-ai status, ./own-ai start, ./own-ai open"
+  # Perl, because every Mac and Linux has it and Git Bash on Windows brings it: nothing to install for this.
+  printf '%s' "$q" | perl -MJSON::PP -0777 -ne 'use Encode; print encode_json({model=>"own-ai", messages=>[{role=>"user", content=>decode("UTF-8",$_)}]})' \
+    | curl -sS -m 1800 -H 'Content-Type: application/json' --data-binary @- "http://127.0.0.1:$port/v1/chat/completions" \
+    | perl -MJSON::PP -0777 -ne 'binmode STDOUT,":utf8"; $r=eval{decode_json($_)}; if($r && $r->{choices}){print $r->{choices}[0]{message}{content},"\n"; warn "(cut off: the answer got too long)\n" if $r->{choices}[0]{finish_reason} eq "length"} else {print STDERR "No answer: $_\n"; exit 1}'
+  ;;
+status)
+  tools; who
+  if running; then
+    n=$(minutes); p=$(price "$kind")
+    echo "ON: $id, $kind, $n minutes${p:+, about \$$(awk -v p="$(hourly "$p")" -v n="$n" 'BEGIN{printf "%.2f", p*n/60}') so far}"
+    answers && echo "The model answers at http://localhost:$port" || echo "No connection from here. ./own-ai open"
+  else echo "OFF. Nothing is running and nothing costs money."; fi
+  ;;
+log)
+  tools; who
+  running || { [ -f "$box/last" ] || die "no machine has run yet."; echo "The machine is off. Its last words:"; last_words; exit 0; }
+  cloud ssm start-session --target "$id" --document-name AWS-StartNonInteractiveCommand --parameters '{"command":["tail -n 40 /var/log/own-ai.log"]}' < /dev/null
+  ;;
+stop)
+  tools; who; untunnel
+  all=$(machines) || die "AWS did not answer. The machine may still be ON. Try again, or use the AWS console under EC2."
+  ids=$(echo "$all" | awk 'NF>3{print $1}')
+  [ -n "$ids" ] || { echo "It is off already."; exit 0; }
+  cloud ec2 terminate-instances --instance-ids $ids --query 'TerminatingInstances[].[InstanceId,CurrentState.Name]' || die "AWS did not take the order. The machine may still be ON."
+  left=$(machines) || die "the order went out, but AWS did not confirm it. Run ./own-ai status"
+  [ -z "$left" ] && echo "OFF. The machine and its disk are being erased, and the meter has stopped." || die "still there: $left"
+  ;;
+delete)
+  tools; who; "$0" stop || die "the machine could not be stopped, so nothing else was removed."
+  echo "Waiting for the machine to be gone, then removing the rest. A few minutes."
+  ids=$(cloud ec2 describe-instances --filters Name=tag:own-ai,Values=machine Name=instance-state-name,Values=shutting-down --query 'Reservations[].Instances[].InstanceId')
+  [ -n "$ids" ] && cloud ec2 wait instance-terminated --instance-ids $ids
+  cloud cloudformation delete-stack --stack-name $stack && cloud cloudformation wait stack-delete-complete --stack-name $stack || die "AWS could not remove everything. Look at the stack '$stack' in the AWS console under CloudFormation."
+  disks=$(cloud ec2 describe-volumes --filters Name=tag:own-ai,Values=disk --query 'Volumes[].VolumeId') || die "the rest is gone, but AWS did not answer about disks. Look under EC2, Volumes."
+  [ -z "$disks" ] || die "these disks are still there and cost money: $disks"
+  aws --profile "$profile" --region us-east-1 --no-cli-pager budgets delete-budget --account-id "$account" --budget-name own-ai > /dev/null 2>&1
+  rm -rf "$box"; echo "GONE. No machine, no disk, no stack, no alarm. Your account is as it was, except for the limit AWS granted."
+  ;;
+*) sed -n '2,13p' "$0" | sed 's/^# \{0,1\}//' ;;
+esac
